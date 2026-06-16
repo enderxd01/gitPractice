@@ -3,6 +3,7 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7735.h>
 #include <SPI.h>
+#include <math.h>
 
 // --- Pines Pantalla ---
 #define TFT_CS   5
@@ -23,33 +24,41 @@
 #define LOW_ZONE   1200
 #define HIGH_ZONE  3000
 
-// --- Colores Doom Slayer (Rojo Oscuro y Negro) ---
-#define COLOR_BG       0x0000  // Negro puro
-#define COLOR_DARK_RED 0x4800  // Rojo oscuro
-#define COLOR_RED      0xF800  // Rojo brillante
-#define COLOR_BLOOD    0x8000  // Rojo sangre
-#define COLOR_ORANGE   0xFA20  // Naranja rojo
-#define COLOR_WHITE    0xFFFF  // Blanco
-#define COLOR_GRAY     0x8410  // Gris oscuro
-#define COLOR_GREEN    0x07E0  // Verde
-#define COLOR_YELLOW   0xFFE0  // Amarillo
+// --- Colores Doom Slayer ---
+#define COLOR_BG       0x0000
+#define COLOR_DARK_RED 0x4800
+#define COLOR_RED      0xF800
+#define COLOR_BLOOD    0x8000
+#define COLOR_ORANGE   0xFA20
+#define COLOR_WHITE    0xFFFF
+#define COLOR_GRAY     0x8410
+#define COLOR_GREEN    0x07E0
+#define COLOR_YELLOW   0xFFE0
+#define COLOR_CYAN     0x07FF
 
 Adafruit_ST7735 tft = Adafruit_ST7735(TFT_CS, TFT_DC, TFT_RST);
 Preferences prefs;
 
 // --- Máquina de Estados ---
-enum EstadoApp { INTRO, LISTA, DETALLE, VELOCIDAD, DISPOSITIVOS, CONECTANDO, CONECTADO };
+enum EstadoApp { INTRO, LISTA, DETALLE, RADAR, VELOCIDAD, DISPOSITIVOS, CONECTANDO, CONECTADO };
 EstadoApp estadoActual = INTRO;
+
+// --- Estructura de Red WiFi ---
+struct RedWiFi {
+  String ssid;
+  int rssi;
+  int canal;
+  uint8_t mac[6];
+  wifi_auth_mode_t auth;
+  int dispositivosConectados;
+};
 
 // --- Variables Globales ---
 int totalRedes = 0, offset = 0, seleccion = 0;
 unsigned long lastMove = 0;
 int moveDelay = 180;
-int vistaDetalle = 0;
-float velocidadBajada = 0, velocidadSubida = 0;
-int dispositivosConectados = 0;
+RedWiFi redesActuales[20];
 
-// --- Estructura para almacenar datos de pruebas ---
 struct DatosPrueba {
   float pingMs;
   float velocidadBajada;
@@ -92,19 +101,41 @@ String bssidToKey(int idx) {
   return String(buf);
 }
 
-// --- Función PING Simple Mejorada ---
+// --- Función PING Simple ---
 int pingHost(IPAddress ip) {
   WiFiClient client;
   unsigned long start = millis();
   
-  // Intenta conexión TCP en puerto 80 como método alternativo de "ping"
   if (client.connect(ip, 80)) {
     client.stop();
     return (int)(millis() - start);
   }
-  
-  // Si falla, retorna -1
   return -1;
+}
+
+// --- Contar dispositivos rápido ---
+int contarDispositivosRed() {
+  IPAddress localIP = WiFi.localIP();
+  IPAddress subnet = WiFi.subnetMask();
+  
+  uint32_t ipInt = (uint32_t) localIP;
+  uint32_t maskInt = (uint32_t) subnet;
+  uint32_t networkInt = ipInt & maskInt;
+  uint32_t broadcastInt = networkInt | ~maskInt;
+  
+  int devicesFound = 0;
+  
+  for (uint32_t ip = networkInt + 1; ip < broadcastInt && devicesFound < 10; ip++) {
+    IPAddress testIP(ip);
+    
+    int p = pingHost(testIP);
+    if (p > 0 && p < 5000) {
+      devicesFound++;
+    }
+    delay(100);
+  }
+  
+  return devicesFound;
 }
 
 // --- Dibujar Borde Decorativo Doom ---
@@ -115,7 +146,7 @@ void dibujarBordeDoom() {
   tft.drawLine(159, 0, 159, 127, COLOR_RED);
 }
 
-// --- Animación de Carga tipo Doom ---
+// --- Animación de Carga ---
 void animarCarga(const char* mensaje) {
   tft.fillScreen(COLOR_BG);
   dibujarBordeDoom();
@@ -136,7 +167,19 @@ void animarCarga(const char* mensaje) {
   delay(200);
 }
 
-// --- Pantalla Principal - Lista de Redes ---
+// --- Actualizar datos de redes ---
+void actualizarRedes() {
+  totalRedes = WiFi.scanNetworks();
+  for (int i = 0; i < totalRedes && i < 20; i++) {
+    redesActuales[i].ssid = WiFi.SSID(i);
+    redesActuales[i].rssi = WiFi.RSSI(i);
+    redesActuales[i].canal = WiFi.channel(i);
+    redesActuales[i].auth = WiFi.encryptionType(i);
+    WiFi.BSSID(i, redesActuales[i].mac);
+  }
+}
+
+// --- PANTALLA LISTA DE REDES CON SCROLL INFINITO ---
 void mostrarRedes() {
   tft.fillScreen(COLOR_BG);
   dibujarBordeDoom();
@@ -147,7 +190,7 @@ void mostrarRedes() {
   tft.setCursor(6, 2);
   tft.print("=== REDES WIFI ===");
 
-  // Barra de Scroll
+  // Barra de Scroll mejorada
   if (totalRedes > 5) {
     int barHeight = (5 > (totalRedes - 5)) ? 100 : (100 * 5 / totalRedes);
     if (barHeight < 10) barHeight = 10;
@@ -166,11 +209,11 @@ void mostrarRedes() {
     tft.setTextColor(COLOR_ORANGE);
     tft.print(i + 1); tft.print(". "); 
     
-    String s = WiFi.SSID(i);
+    String s = redesActuales[i].ssid;
     if (s.length() > 14) s = s.substring(0, 14);
     tft.print(s);
 
-    int rssi = WiFi.RSSI(i);
+    int rssi = redesActuales[i].rssi;
     uint16_t c = (rssi > -60) ? COLOR_GREEN : (rssi > -75 ? COLOR_ORANGE : COLOR_RED);
     int signalWidth = (rssi >= -30) ? 20 : ((rssi <= -100) ? 1 : ((rssi + 100) * 20 / 70));
     tft.fillRect(110, y + 2, signalWidth, 8, c);
@@ -181,21 +224,21 @@ void mostrarRedes() {
   
   tft.setTextColor(COLOR_GRAY);
   tft.setCursor(6, 120);
-  tft.printf("Total: %d", totalRedes);
+  tft.printf("Total: %d | Pos: %d", totalRedes, seleccion + 1);
 }
 
-// --- Pantalla de Información de Red ---
+// --- PANTALLA DETALLE DE RED ---
 void mostrarDetalles() {
   tft.fillScreen(COLOR_BG);
   dibujarBordeDoom();
   tft.setTextSize(1);
 
-  String ssid = WiFi.SSID(seleccion);
-  int rssi = WiFi.RSSI(seleccion);
-  int canal = WiFi.channel(seleccion);
-  wifi_auth_mode_t auth = WiFi.encryptionType(seleccion);
-  uint8_t mac[6];
-  WiFi.BSSID(seleccion, mac);
+  int idx = seleccion;
+  String ssid = redesActuales[idx].ssid;
+  int rssi = redesActuales[idx].rssi;
+  int canal = redesActuales[idx].canal;
+  wifi_auth_mode_t auth = redesActuales[idx].auth;
+  uint8_t* mac = redesActuales[idx].mac;
 
   tft.setCursor(6, 2);
   tft.setTextColor(COLOR_RED);
@@ -209,6 +252,16 @@ void mostrarDetalles() {
   tft.setCursor(6, 32);
   tft.setTextColor(COLOR_GREEN);
   tft.printf("SENIAL: %d dBm", rssi);
+
+  // Mostrar calidad de señal en barras
+  int barras = (rssi + 100) / 14;
+  if (barras < 1) barras = 1;
+  if (barras > 7) barras = 7;
+  
+  tft.setCursor(90, 32);
+  for (int i = 0; i < barras; i++) {
+    tft.fillRect(95 + i*6, 38 - i*2, 5, i*2 + 2, COLOR_GREEN);
+  }
 
   tft.setCursor(6, 46);
   tft.setTextColor(COLOR_ORANGE);
@@ -225,23 +278,91 @@ void mostrarDetalles() {
   tft.printf("MAC: %02X:%02X:%02X:%02X:%02X:%02X", 
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
-  String savedPass = prefs.getString(bssidToKey(seleccion).c_str(), "");
+  // Tipo de banda
+  String banda = (canal <= 14) ? "2.4GHz" : "5GHz";
   tft.setCursor(6, 88);
-  tft.setTextColor(COLOR_ORANGE);
-  if (savedPass.length() > 0) {
-    tft.printf("CLAVE: %s", savedPass.c_str());
-  } else {
-    tft.setTextColor(COLOR_RED);
-    tft.print("CLAVE: NO GUARDADA");
-  }
+  tft.setTextColor(COLOR_CYAN);
+  tft.printf("BANDA: %s", banda.c_str());
 
   tft.setCursor(6, 110);
   tft.setTextColor(COLOR_GREEN);
-  tft.print("[->] VELOCIDAD");
+  tft.print("[<--] ATRAS [->] RADAR");
   
   tft.setCursor(6, 125);
-  tft.setTextColor(COLOR_GREEN);
+  tft.setTextColor(COLOR_YELLOW);
   tft.print("[SW] CONECTAR");
+}
+
+// --- RADAR MILITAR EN TIEMPO REAL ---
+void mostrarRadar() {
+  tft.fillScreen(COLOR_BG);
+  dibujarBordeDoom();
+  
+  tft.setTextSize(1);
+  tft.setTextColor(COLOR_RED);
+  tft.setCursor(6, 2);
+  tft.print("=== RADAR MILITAR ===");
+
+  // Dibujar círculos del radar
+  int centerX = 80, centerY = 60;
+  int maxRadius = 45;
+  
+  // Círculos concéntricos
+  for (int r = 10; r < maxRadius; r += 15) {
+    tft.drawCircle(centerX, centerY, r, COLOR_DARK_RED);
+  }
+  
+  // Líneas de referencia (cruz)
+  tft.drawLine(centerX - maxRadius, centerY, centerX + maxRadius, centerY, COLOR_DARK_RED);
+  tft.drawLine(centerX, centerY - maxRadius, centerX, centerY + maxRadius, COLOR_DARK_RED);
+  
+  // Líneas diagonales
+  tft.drawLine(centerX - 32, centerY - 32, centerX + 32, centerY + 32, COLOR_DARK_RED);
+  tft.drawLine(centerX - 32, centerY + 32, centerX + 32, centerY - 32, COLOR_DARK_RED);
+
+  // Mostrar redes wifi como puntos en el radar
+  for (int i = 0; i < totalRedes && i < 20; i++) {
+    int rssi = redesActuales[i].rssi;
+    
+    // Calcular distancia basada en RSSI
+    float distancia = (float)(rssi + 100) / 70.0 * maxRadius;
+    
+    // Ángulo aleatorio pero consistente por BSSID
+    uint8_t* mac = redesActuales[i].mac;
+    int angulo = (mac[5] * 256 + mac[4]) % 360;
+    
+    // Calcular posición en el radar
+    float rad = angulo * 3.14159 / 180.0;
+    int posX = centerX + (int)(cos(rad) * distancia);
+    int posY = centerY + (int)(sin(rad) * distancia);
+    
+    // Color según calidad
+    uint16_t color;
+    if (rssi > -60) {
+      color = COLOR_GREEN;
+    } else if (rssi > -75) {
+      color = COLOR_ORANGE;
+    } else {
+      color = COLOR_RED;
+    }
+    
+    // Dibujar red como círculo
+    tft.fillCircle(posX, posY, 3, color);
+    tft.drawCircle(posX, posY, 3, COLOR_WHITE);
+  }
+
+  // Centro (nosotros)
+  tft.fillCircle(centerX, centerY, 2, COLOR_YELLOW);
+  tft.drawCircle(centerX, centerY, 2, COLOR_WHITE);
+
+  // Información
+  tft.setCursor(6, 110);
+  tft.setTextColor(COLOR_GREEN);
+  tft.printf("Redes: %d", totalRedes);
+  
+  tft.setCursor(6, 125);
+  tft.setTextColor(COLOR_GRAY);
+  tft.print("[<--] ATRAS");
 }
 
 // --- Test de Velocidad Local ---
@@ -506,7 +627,7 @@ void mostrarDispositivos() {
 }
 
 // --- Conectar a Red WiFi ---
-void conectarYMostrar(String ssidNet, String pass) {
+void conectarYMostrar(String ssidNet) {
   tft.fillScreen(COLOR_BG);
   dibujarBordeDoom();
   
@@ -515,7 +636,7 @@ void conectarYMostrar(String ssidNet, String pass) {
   tft.print("CONECTANDO...");
   
   WiFi.disconnect();
-  WiFi.begin(ssidNet.c_str(), pass.c_str());
+  WiFi.begin(ssidNet.c_str(), ""); // Sin contraseña
 
   int intentos = 0;
   int dots = 0;
@@ -536,7 +657,6 @@ void conectarYMostrar(String ssidNet, String pass) {
   
   if (WiFi.status() == WL_CONNECTED) {
     doomSuccess();
-    prefs.putString(bssidToKey(seleccion).c_str(), pass);
     
     tft.setCursor(6, 10);
     tft.setTextColor(COLOR_GREEN);
@@ -571,15 +691,9 @@ void conectarYMostrar(String ssidNet, String pass) {
     tft.setTextColor(COLOR_RED);
     tft.print("CONEXION FALLIDA!");
     
-    if (pass.length() == 0) {
-      tft.setCursor(6, 50);
-      tft.setTextColor(COLOR_ORANGE);
-      tft.print("Red requiere clave");
-    } else {
-      tft.setCursor(6, 50);
-      tft.setTextColor(COLOR_ORANGE);
-      tft.print("Clave incorrecta");
-    }
+    tft.setCursor(6, 50);
+    tft.setTextColor(COLOR_ORANGE);
+    tft.print("Red requiere clave");
     
     tft.setCursor(6, 125);
     tft.setTextColor(COLOR_GREEN);
@@ -589,13 +703,8 @@ void conectarYMostrar(String ssidNet, String pass) {
   while(digitalRead(JOY_SW) != LOW) { delay(10); }
   doomMove();
   
-  if (WiFi.status() == WL_CONNECTED) {
-    estadoActual = LISTA;
-    mostrarRedes();
-  } else {
-    estadoActual = LISTA;
-    mostrarRedes();
-  }
+  estadoActual = LISTA;
+  mostrarRedes();
 }
 
 // --- Pantalla de Intro ---
@@ -621,7 +730,7 @@ void mostrarIntro() {
   tft.setCursor(10, 65);
   tft.print("Analizador de Redes");
   tft.setCursor(15, 75);
-  tft.print("Velocidad & Senial");
+  tft.print("Radar Militar en Vivo");
   
   tft.setTextColor(COLOR_GREEN);
   tft.setCursor(20, 105);
@@ -650,7 +759,7 @@ void setup() {
   delay(2000);
   
   animarCarga("Escaneando...");
-  totalRedes = WiFi.scanNetworks();
+  actualizarRedes();
   estadoActual = LISTA;
   mostrarRedes();
 }
@@ -679,20 +788,25 @@ void loop() {
         }
       }
       
-      if (x > HIGH_ZONE) {
+      if (x < LOW_ZONE) {
         doomSelect();
         estadoActual = DETALLE;
         mostrarDetalles();
         delay(250);
       }
       
+      if (x > HIGH_ZONE) {
+        doomSelect();
+        animarCarga("Escaneando...");
+        actualizarRedes();
+        mostrarRedes();
+        delay(250);
+      }
+      
       if (sw) {
         doomError();
-        animarCarga("Refrescando...");
-        totalRedes = WiFi.scanNetworks();
-        seleccion = 0;
-        offset = 0;
-        mostrarRedes();
+        mostrarRadar();
+        estadoActual = RADAR;
         delay(250);
       }
       break;
@@ -707,18 +821,30 @@ void loop() {
       
       if (x > HIGH_ZONE) {
         doomSelect();
-        testVelocidadLocal();
-        contarDispositivosConectados();
-        mostrarVelocidad();
-        estadoActual = VELOCIDAD;
+        mostrarRadar();
+        estadoActual = RADAR;
         delay(250);
       }
       
       if (sw) {
         doomSelect();
-        String ssidNet = WiFi.SSID(seleccion);
-        String saved = prefs.getString(bssidToKey(seleccion).c_str(), "");
-        conectarYMostrar(ssidNet, saved);
+        String ssidNet = redesActuales[seleccion].ssid;
+        conectarYMostrar(ssidNet);
+      }
+      break;
+
+    case RADAR:
+      if (x < LOW_ZONE) {
+        doomMove();
+        estadoActual = DETALLE;
+        mostrarDetalles();
+        delay(250);
+      }
+      
+      if (sw) {
+        doomSelect();
+        mostrarRadar();
+        delay(250);
       }
       break;
 
@@ -727,21 +853,6 @@ void loop() {
         doomMove();
         estadoActual = DETALLE;
         mostrarDetalles();
-        delay(250);
-      }
-      
-      if (y < LOW_ZONE) {
-        doomMove();
-        mostrarDispositivos();
-        estadoActual = DISPOSITIVOS;
-        delay(250);
-      }
-      
-      if (y > HIGH_ZONE) {
-        doomMove();
-        testVelocidadLocal();
-        contarDispositivosConectados();
-        mostrarVelocidad();
         delay(250);
       }
       
@@ -757,8 +868,8 @@ void loop() {
     case DISPOSITIVOS:
       if (x < LOW_ZONE) {
         doomMove();
-        mostrarVelocidad();
         estadoActual = VELOCIDAD;
+        mostrarVelocidad();
         delay(250);
       }
       break;
@@ -768,6 +879,7 @@ void loop() {
         doomMove();
         WiFi.disconnect();
         estadoActual = LISTA;
+        actualizarRedes();
         mostrarRedes();
         delay(250);
       }
