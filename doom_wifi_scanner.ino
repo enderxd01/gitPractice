@@ -3,10 +3,6 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7735.h>
 #include <SPI.h>
-#include <esp_wifi.h>
-#include <lwip/icmp.h>
-#include <lwip/sockets.h>
-#include <lwip/inet.h>
 
 // --- Pines Pantalla ---
 #define TFT_CS   5
@@ -96,55 +92,18 @@ String bssidToKey(int idx) {
   return String(buf);
 }
 
-// --- Función PING Simple ---
+// --- Función PING Simple Mejorada ---
 int pingHost(IPAddress ip) {
-  static int seq = 0;
-  static uint16_t id = rand();
-  
-  int sock = socket(AF_INET, SOCK_RAW, IP_PROTO_ICMP);
-  if (sock < 0) return -1;
-  
-  struct sockaddr_in to;
-  to.sin_len = sizeof(to);
-  to.sin_family = AF_INET;
-  to.sin_addr.s_addr = ip;
-  
-  struct icmp_echo_hdr *iecho = (struct icmp_echo_hdr *) malloc(56 + ICMP_HDR_LEN);
-  if (!iecho) {
-    close(sock);
-    return -1;
-  }
-  
-  iecho->type = ICMP_ECHO;
-  iecho->code = 0;
-  iecho->chksum = 0;
-  iecho->id = id;
-  iecho->seqno = htons(seq++);
-  iecho->_ttl = 0;
-  
+  WiFiClient client;
   unsigned long start = millis();
-  int err = sendto(sock, iecho, 56 + ICMP_HDR_LEN, 0, (struct sockaddr*) &to, sizeof(to));
   
-  if (err > 0) {
-    struct sockaddr_in from;
-    socklen_t fromlen = sizeof(from);
-    
-    int maxwait = 3000;
-    struct timeval tv;
-    tv.tv_sec = maxwait / 1000;
-    tv.tv_usec = (maxwait % 1000) * 1000;
-    
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    
-    int len = recvfrom(sock, iecho, 56 + ICMP_HDR_LEN, 0, (struct sockaddr*) &from, &fromlen);
-    
-    if (len >= 12) {
-      return (int)(millis() - start);
-    }
+  // Intenta conexión TCP en puerto 80 como método alternativo de "ping"
+  if (client.connect(ip, 80)) {
+    client.stop();
+    return (int)(millis() - start);
   }
   
-  close(sock);
-  free(iecho);
+  // Si falla, retorna -1
   return -1;
 }
 
@@ -188,7 +147,7 @@ void mostrarRedes() {
   tft.setCursor(6, 2);
   tft.print("=== REDES WIFI ===");
 
-  // Barra de Scroll - CORREGIDO
+  // Barra de Scroll
   if (totalRedes > 5) {
     int barHeight = (5 > (totalRedes - 5)) ? 100 : (100 * 5 / totalRedes);
     if (barHeight < 10) barHeight = 10;
@@ -303,13 +262,13 @@ void testVelocidadLocal() {
   int pingTotal = 0;
   int pingCount = 0;
   
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < 3; i++) {
     int p = pingHost(gateway);
-    if (p > 0) {
+    if (p > 0 && p < 5000) {
       pingTotal += p;
       pingCount++;
     }
-    delay(300);
+    delay(500);
   }
   
   datosPrueba.pingMs = (pingCount > 0) ? (pingTotal / (float)pingCount) : 999;
@@ -317,7 +276,7 @@ void testVelocidadLocal() {
   tft.fillRect(6, 20, 150, 10, COLOR_BG);
   tft.setCursor(6, 20);
   tft.setTextColor(COLOR_GREEN);
-  tft.printf("PING: %.1f ms", datosPrueba.pingMs);
+  tft.printf("PING: %.0f ms", datosPrueba.pingMs);
 
   tft.setCursor(6, 35);
   tft.setTextColor(COLOR_ORANGE);
@@ -333,7 +292,7 @@ void testVelocidadLocal() {
     client.println("Connection: close");
     client.println();
     
-    while (client.connected() && millis() - startDown < 2000) {
+    while (client.connected() && millis() - startDown < 3000) {
       if (client.available()) {
         bytesDown += client.read();
       }
@@ -342,14 +301,16 @@ void testVelocidadLocal() {
   }
   
   unsigned long timeMsDown = millis() - startDown;
-  if (timeMsDown > 0) {
+  if (timeMsDown > 100) {
     datosPrueba.velocidadBajada = (bytesDown * 8.0) / (timeMsDown / 1000.0) / 1000;
+  } else {
+    datosPrueba.velocidadBajada = 0;
   }
 
   tft.fillRect(6, 35, 150, 10, COLOR_BG);
   tft.setCursor(6, 35);
   tft.setTextColor(COLOR_GREEN);
-  tft.printf("BAJADA: %.1f Kbps", datosPrueba.velocidadBajada);
+  tft.printf("BAJADA: %.0f Kbps", datosPrueba.velocidadBajada);
 
   tft.setCursor(6, 50);
   tft.setTextColor(COLOR_ORANGE);
@@ -360,24 +321,28 @@ void testVelocidadLocal() {
   WiFiClient clientUp;
   
   if (clientUp.connect("8.8.8.8", 80)) {
-    char buffer[256];
+    char buffer[512];
     memset(buffer, 'A', sizeof(buffer));
     
-    while (millis() - startUp < 2000) {
-      clientUp.write((uint8_t*)buffer, sizeof(buffer));
-      bytesUp += sizeof(buffer);
+    while (millis() - startUp < 3000) {
+      if (clientUp.write((uint8_t*)buffer, sizeof(buffer)) > 0) {
+        bytesUp += sizeof(buffer);
+      }
     }
     clientUp.stop();
   }
   
   unsigned long timeMsUp = millis() - startUp;
-  datosPrueba.velocidadSubida = (bytesUp > 0 && timeMsUp > 0) ? 
-    ((bytesUp * 8.0) / (timeMsUp / 1000.0) / 1000) : 0;
+  if (timeMsUp > 100) {
+    datosPrueba.velocidadSubida = (bytesUp * 8.0) / (timeMsUp / 1000.0) / 1000;
+  } else {
+    datosPrueba.velocidadSubida = 0;
+  }
 
   tft.fillRect(6, 50, 150, 10, COLOR_BG);
   tft.setCursor(6, 50);
   tft.setTextColor(COLOR_GREEN);
-  tft.printf("SUBIDA: %.1f Kbps", datosPrueba.velocidadSubida);
+  tft.printf("SUBIDA: %.0f Kbps", datosPrueba.velocidadSubida);
 
   doomSuccess();
   delay(2000);
@@ -414,7 +379,7 @@ int contarDispositivosConectados() {
     IPAddress testIP(ip);
     
     int p = pingHost(testIP);
-    if (p > 0) {
+    if (p > 0 && p < 5000) {
       devicesFound++;
       
       tft.setCursor(6, yPos);
@@ -427,7 +392,7 @@ int contarDispositivosConectados() {
       yPos += 12;
       count++;
     }
-    delay(150);
+    delay(200);
   }
 
   tft.setCursor(6, 115);
@@ -456,21 +421,21 @@ void mostrarVelocidad() {
   tft.print("PING:");
   tft.setCursor(50, 22);
   tft.setTextColor(COLOR_GREEN);
-  tft.printf("%.1f ms", datosPrueba.pingMs);
+  tft.printf("%.0f ms", datosPrueba.pingMs);
 
   tft.setCursor(6, 40);
   tft.setTextColor(COLOR_ORANGE);
   tft.print("BAJADA:");
   tft.setCursor(50, 40);
   tft.setTextColor(COLOR_GREEN);
-  tft.printf("%.1f Kbps", datosPrueba.velocidadBajada);
+  tft.printf("%.0f Kbps", datosPrueba.velocidadBajada);
 
   tft.setCursor(6, 58);
   tft.setTextColor(COLOR_ORANGE);
   tft.print("SUBIDA:");
   tft.setCursor(50, 58);
   tft.setTextColor(COLOR_GREEN);
-  tft.printf("%.1f Kbps", datosPrueba.velocidadSubida);
+  tft.printf("%.0f Kbps", datosPrueba.velocidadSubida);
 
   tft.setCursor(6, 76);
   tft.setTextColor(COLOR_ORANGE);
